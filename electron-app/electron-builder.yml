@@ -1,0 +1,38 @@
+# electron-builder 打包配置（NSIS 安装包 + 便携 ZIP 双产物）
+# 说明：当前 Linux 构建环境无 wine / NSIS 工具链，无法在此产出 Windows 安装包；
+#       本配置供 Windows 本机或 CI（含 wine）执行 `npm run dist:win` 时使用。
+#       日常便携 ZIP 仍走现有 electron-packager 目录组装 + zip 链路。
+
+appId: com.mp4togif.app
+productName: MP4ToGIF
+copyright: MP4ToGIF
+
+directories:
+  output: dist/builder
+
+files:
+  - main.js
+  - preload.js
+  - lib/**/*
+  - app/**/*
+  - resources/**/*
+
+win:
+  icon: build/icon.ico
+  target:
+    - target: nsis
+      arch: [x64]
+    - target: zip
+      arch: [x64]
+  artifactName: ${productName}-${version}-win-x64.${ext}
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  allowElevation: true
+  deleteAppDataOnUninstall: false
+  artifactName: ${productName}-${version}-win-x64-setup.${ext}
+
+# 内置的大体积静态包不参与增量哈希以外的额外压缩，保持随包原样
+asar: false
