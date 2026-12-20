@@ -156,6 +156,7 @@
   .recent-row{margin-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
   .recent-list{display:flex;gap:6px;flex-wrap:wrap}
   .recent-item{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .recent-item.missing{opacity:.4;text-decoration:line-through;cursor:not-allowed}
 
   /* ===== 预览与控制 ===== */
   .preview-box{margin-bottom:16px;border-radius:12px;overflow:hidden;background:var(--thumb-bg);border:1px solid var(--line);display:flex;justify-content:center;min-height:120px}
@@ -1722,10 +1723,17 @@ function renderRecent(){
       var g=document.createElement("div"); g.className="recent-group";
       var t=document.createElement("div"); t.className="recent-dir"; t.textContent=dir; g.appendChild(t);
       groups[dir].slice(0,4).forEach(function(rec){
+        var missing = rec.exists === false;
         var b=document.createElement("button");
-        b.type="button"; b.className="mini recent-item"; b.textContent=rec.name||rec.path;
-        b.title=rec.path;
-        b.addEventListener("click",function(){ addElectronFiles([{path:rec.path,name:rec.name}]); });
+        b.type="button"; b.className="mini recent-item"+(missing?" missing":"");
+        b.textContent=rec.name||rec.path;
+        b.title = missing ? "文件已移动或删除，请重新导入："+rec.path : rec.path;
+        if(missing){
+          b.disabled=true;
+          b.addEventListener("click",function(){ toast("该文件已移动或删除，请重新导入","info"); });
+        } else {
+          b.addEventListener("click",function(){ addElectronFiles([{path:rec.path,name:rec.name}]); });
+        }
         g.appendChild(b);
       });
       list.appendChild(g);
@@ -4401,7 +4409,7 @@ function renderCourseResult(res){
       a.style.cursor="pointer"; a.title="在目录中打开";
       a.addEventListener("click",function(){ if(window.api&&window.api.openPath) window.api.openPath(seg.mp3Path); });
     } else {
-      var aNo=document.createElement("span"); aNo.className="meta"; aNo.textContent=seg.hasAudio?"音频未生成":"无音轨（仅 GIF）";
+      var aNo=document.createElement("span"); aNo.className="meta"; aNo.textContent=seg.hasAudio===false?"无音轨（仅 GIF）":"音频未生成";
       a.appendChild(aNo);
     }
     files.appendChild(a);

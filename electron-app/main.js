@@ -13,7 +13,7 @@ const {
 } = require("./lib/pure.js");
 const ziputil = require("./lib/ziputil.js");
 
-const APP_VERSION = "1.16.0";
+const APP_VERSION = "1.16.1";
 
 /* 可导入的视频扩展名（目录批量导入 / CLI 复用） */
 var VIDEO_EXT = [".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".flv", ".wmv", ".ts", ".m2ts"];
@@ -414,7 +414,7 @@ function probeFull(inputPath) {
     proc.stderr.on("data", function (d) { stderr += d.toString(); });
     proc.on("error", function () { finish(null); });
     proc.on("close", function () { finish(parseProbe(stderr)); });
-    setTimeout(function () { try { proc.kill(); } catch (e) {} finish(null); }, 4000);
+    setTimeout(function () { try { proc.kill(); } catch (e) {} finish(null); }, 8000);
   });
 }
 
@@ -439,7 +439,7 @@ function probeKeyframes(inputPath) {
       while ((m = re.exec(stderr))) times.push(parseFloat(m[1]));
       finish(times);
     });
-    setTimeout(function () { try { proc.kill(); } catch (e) {} finish([]); }, 4000);
+    setTimeout(function () { try { proc.kill(); } catch (e) {} finish([]); }, 10000);
   });
 }
 
@@ -657,23 +657,39 @@ function singleConvert(payload, sender, codec, ext, outDir, outputPath, segDur) 
   return attempt(true, false);
 }
 
+/* 分批并发：最多 limit 路同时执行，避免长片分段把 CPU / 内存打满；结果按原序返回 */
+function mapLimit(items, limit, fn) {
+  var idx = 0, results = [];
+  limit = Math.max(1, Math.min(limit, items.length));
+  function worker() {
+    if (idx >= items.length) return Promise.resolve();
+    var cur = idx++;
+    return Promise.resolve(fn(items[cur], cur)).then(function (r) { results[cur] = r; return worker(); });
+  }
+  var workers = [];
+  for (var w = 0; w < limit; w++) workers.push(worker());
+  return Promise.all(workers).then(function () { return results; });
+}
+
 /* 长 GIF 分段并行：切片各自转码中间段，再用 concat filter 按序合并；APNG/WebP 不分段 */
 function segmentConvert(payload, sender, codec, ext, outDir, outputPath, segDur) {
   var start = payload.start || 0;
   var parts = Math.min(segmentParts(), Math.max(2, Math.ceil(segDur / SEGMENT_LEN_SEC)));
   var partDur = segDur / parts;
   var partPaths = [];
-  var jobs = [];
+  // 分段内部仍受并发护栏约束：批大小取全局并发上限，避免 N 段同时各开满线程
+  var batch = Math.min(parts, maxConcurrent());
 
+  var partJobs = [];
   for (var k = 0; k < parts; k++) {
     var ss = start + k * partDur;
     var partPath = path.join(outDir, "part" + k + ".gif");
     partPaths.push(partPath);
     var args = buildArgs(payload, payload.inputPath, partPath, { ss: ss, dur: partDur, direct: false });
-    jobs.push(runFfmpeg(args, partPath, payload.duration || 0, sender));
+    partJobs.push(runFfmpeg(args, partPath, payload.duration || 0, sender));
   }
 
-  return Promise.all(jobs).then(function () {
+  return mapLimit(partJobs, batch, function (job) { return job; }).then(function () {
     var concatArgs = ["-y", "-hide_banner", "-nostats"];
     partPaths.forEach(function (p) { concatArgs.push("-i", p); });
     var inputs = partPaths.map(function (_, i) { return "[" + i + ":v]"; }).join("");
@@ -775,8 +791,9 @@ function runConvert(payload, sender) {
     normalizeQuality(payload);
     applySpeedProfile(payload, segDur0);
     var inputPath = payload.inputPath;
-    if (!inputPath || !fs.existsSync(inputPath)) return reject(new Error("找不到源文件"));
+    if (!inputPath) return reject(new Error("未选择源文件"));
 
+    function proceed() {
     var kfPromise = (payload.start > 0 && payload.alignKeyframes !== false)
       ? probeKeyframes(inputPath) : Promise.resolve([]);
     Promise.all([probeFull(inputPath), kfPromise]).then(function (res) {
@@ -837,6 +854,17 @@ function runConvert(payload, sender) {
         resolve(r);
       }, reject);
     });
+    }
+
+    // 源文件存在性：先同步检查；文件可能刚解锁 / 路径瞬时占用，短暂重试一次后再判定失效
+    if (fs.existsSync(inputPath)) {
+      proceed();
+    } else {
+      setTimeout(function () {
+        if (fs.existsSync(inputPath)) proceed();
+        else reject(new Error("找不到源文件：" + path.basename(inputPath) + "（文件可能已被移动、删除或改名，请重新导入）"));
+      }, 300);
+    }
   });
 }
 
@@ -933,7 +961,13 @@ ipcMain.handle("pick-folder", function () {
   });
 });
 
-ipcMain.handle("list-recent", function () { return loadSettings().recentFiles || []; });
+ipcMain.handle("list-recent", function () {
+  return (loadSettings().recentFiles || []).map(function (f) {
+    var exists = false;
+    try { exists = fs.existsSync(f.path); } catch (e) {}
+    return { path: f.path, name: f.name, time: f.time, exists: exists };
+  });
+});
 ipcMain.handle("record-recent", function (_e, f) {
   if (f && f.path) pushRecent([{ path: f.path, name: f.name || path.basename(f.path) }]);
   return loadSettings().recentFiles || [];
@@ -1855,19 +1889,26 @@ ipcMain.handle("fetch-web-batch", function (event, data) {
 
 /* ===== 课程切段：按固定时长分段，每段成对导出 GIF + MP3；无音轨段仅出 GIF 并标注；单段失败不阻塞其余 ===== */
 
-/* 探测源文件是否含音频流（容错：探测失败按无音轨处理，不阻断转码） */
+/* 探测源文件是否含音频流。返回 true 明确有音轨 / false 明确无音轨 / null 未知（超时或进程异常，调用方应再尝试抽取以实测为准） */
 function probeHasAudio(inputPath) {
   return new Promise(function (resolve) {
-    var done = false;
+    var done = false, timedOut = false;
     var finish = function (v) { if (!done) { done = true; resolve(v); } };
     var proc;
     try { proc = spawn(ffmpegBin(), ["-hide_banner", "-i", inputPath], { windowsHide: true }); }
-    catch (e) { finish(false); return; }
+    catch (e) { finish(null); return; }
     var stderr = "";
     proc.stderr.on("data", function (d) { stderr += d.toString(); });
-    proc.on("error", function () { finish(false); });
-    proc.on("close", function () { finish(/Audio:\s*[a-zA-Z0-9_]+/.test(stderr)); });
-    setTimeout(function () { try { proc.kill(); } catch (e) {} finish(false); }, 4000);
+    proc.on("error", function () { finish(null); });
+    proc.on("close", function () {
+      if (timedOut) return;
+      finish(/Audio:\s*[A-Za-z0-9_]+/.test(stderr));
+    });
+    setTimeout(function () {
+      timedOut = true;
+      try { proc.kill(); } catch (e) {}
+      finish(null); // 超时不判定为无音轨，交由抽取环节实测
+    }, 10000);
   });
 }
 
@@ -1875,7 +1916,7 @@ function probeHasAudio(inputPath) {
 function extractSegmentMp3(inputPath, start, dur, mp3Path) {
   return new Promise(function (resolve) {
     var args = ["-y", "-hide_banner", "-nostats", "-ss", String(start), "-t", String(dur),
-      "-i", inputPath, "-vn", "-c:a", "libmp3lame", "-q:a", "4", mp3Path];
+      "-i", inputPath, "-map", "0:a:0", "-vn", "-c:a", "libmp3lame", "-q:a", "4", mp3Path];
     var proc;
     try { proc = spawn(ffmpegBin(), args, { windowsHide: true }); }
     catch (e) { return resolve({ mp3Path: null, size: 0, note: "音频抽取启动失败：" + e.message }); }
@@ -1899,7 +1940,8 @@ function extractSegmentMp3(inputPath, start, dur, mp3Path) {
 ipcMain.handle("split-course", function (event, data) {
   return new Promise(function (resolve, reject) {
     var inputPath = (data && data.inputPath) || "";
-    if (!inputPath || !fs.existsSync(inputPath)) return reject(new Error("找不到源视频文件"));
+    if (!inputPath) return reject(new Error("未选择源视频文件"));
+    if (!fs.existsSync(inputPath)) return reject(new Error("找不到源视频文件：" + path.basename(inputPath) + "（文件可能已被移动、删除或改名，请重新导入）"));
     var baseName = safeBaseName((data && data.name) || path.basename(inputPath));
     var segSeconds = clamp(parseInt(data && data.segSeconds, 10) || 60, 5, 1800);
     var sender = event.sender;
@@ -1962,14 +2004,16 @@ ipcMain.handle("split-course", function (event, data) {
               try { fs.rmSync(gifPath, { force: true }); } catch (e) {}
             })
             .then(function () {
-              if (!hasAudio) { seg.note = seg.note || "无音轨，仅导出 GIF"; return null; }
+              // 明确判定无音轨（false）才跳过；true 或未知（null）都尝试抽取，以实际抽取结果为准
+              if (hasAudio === false) { seg.note = seg.note || "无音轨，仅导出 GIF"; return null; }
               return extractSegmentMp3(inputPath, start, dur, mp3Path).then(function (ar) {
                 seg.mp3Path = ar.mp3Path; seg.mp3Size = ar.size;
+                if (ar.mp3Path) seg.hasAudio = true;
                 if (ar.note) seg.note = seg.note ? seg.note + "；" + ar.note : ar.note;
               });
             })
             .then(function () {
-              if (seg.status !== "error") seg.status = seg.mp3Path ? "ok" : (hasAudio ? "warn" : "ok-no-audio");
+              if (seg.status !== "error") seg.status = seg.mp3Path ? "ok" : (hasAudio === false ? "ok-no-audio" : "warn");
               if (seg.status === "error") failCount++; else okCount++;
               segments.push(seg);
               sender.send("course-progress", { index: i + 1, total: total, start: start, dur: dur, ratio: (i + 1) / total, text: "第 " + (i + 1) + "/" + total + " 段完成" });
