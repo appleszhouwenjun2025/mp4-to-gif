@@ -1,19 +1,19 @@
-const { app, BrowserWindow, Menu, ipcMain, dialog, shell, Notification, clipboard } = require("electron");
+const { app, BrowserWindow, Menu, ipcMain, dialog, shell, Notification, clipboard, net } = require("electron");
 const path = require("path");
 const fs = require("fs");
 const os = require("os");
-const https = require("https");
 const crypto = require("crypto");
 const { spawn } = require("child_process");
 const {
   clamp, safeBaseName, timeToSeconds, isVideoFile, isImageFile, isAnimFile, formatSize,
   ditherArg, statsMode, parseProbe, archiveDir,
   detectImageSequence, resolveConflictPath, paramSignature, alignToKeyframe,
-  parseScenePoints, buildSegments, estimateEta
+  parseScenePoints, buildSegments, estimateEta,
+  COURSE_GIF_MAX_BYTES, courseGifTiers
 } = require("./lib/pure.js");
 const ziputil = require("./lib/ziputil.js");
 
-const APP_VERSION = "1.16.1";
+const APP_VERSION = "1.17.0";
 
 /* 可导入的视频扩展名（目录批量导入 / CLI 复用） */
 var VIDEO_EXT = [".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".flv", ".wmv", ".ts", ".m2ts"];
@@ -782,6 +782,43 @@ function postOptimizeGif(outputPath, payload) {
       resolve(null);
     });
     setTimeout(function () { try { proc.kill(); } catch (e) {} resolve(null); }, 60000);
+  });
+}
+
+/* 课程切段单段 GIF 体积上限 20MB：超限先 gifsicle 优化，再按阶梯逐级降质重编码。
+   任一步失败都保留当前最优成品，不阻断整段；resolve { size, reduced, overflow }。 */
+function enforceCourseGifSize(inputPath, start, dur, gifPath, p, sender) {
+  return new Promise(function (resolve) {
+    var sizeOf = function () { try { return fs.existsSync(gifPath) ? fs.statSync(gifPath).size : 0; } catch (e) { return 0; } };
+    var initial = sizeOf();
+    if (initial <= COURSE_GIF_MAX_BYTES) return resolve({ size: initial, reduced: false, overflow: false });
+
+    postOptimizeGif(gifPath, p).then(function () {
+      if (sizeOf() <= COURSE_GIF_MAX_BYTES) return resolve({ size: sizeOf(), reduced: true, overflow: false });
+
+      var tiers = courseGifTiers(p.width, p.height, p.fps, p.colorCount);
+      var idx = 0;
+      function nextTier() {
+        if (idx >= tiers.length) return resolve({ size: sizeOf(), reduced: true, overflow: true });
+        var t = tiers[idx++];
+        var np = Object.assign({}, p, { width: t.width, height: t.height, fps: t.fps, colorCount: t.colorCount, scale: 1, sizeMode: "custom" });
+        var tmp = gifPath + ".re.gif";
+        runFfmpeg(buildArgs(np, inputPath, tmp, { ss: start, dur: dur, noHwaccel: true }), tmp, dur, sender)
+          .then(function () {
+            var newSize = 0; try { newSize = fs.statSync(tmp).size; } catch (e) {}
+            var curSize = sizeOf();
+            if (newSize >= 64 && newSize < curSize) {
+              try { fs.rmSync(gifPath, { force: true }); fs.renameSync(tmp, gifPath); } catch (e) {}
+            } else {
+              try { fs.rmSync(tmp, { force: true }); } catch (e) {}
+            }
+            if (sizeOf() <= COURSE_GIF_MAX_BYTES) resolve({ size: sizeOf(), reduced: true, overflow: false });
+            else nextTier();
+          })
+          .catch(function () { try { fs.rmSync(tmp, { force: true }); } catch (e) {} nextTier(); });
+      }
+      nextTier();
+    });
   });
 }
 
@@ -2004,6 +2041,15 @@ ipcMain.handle("split-course", function (event, data) {
               try { fs.rmSync(gifPath, { force: true }); } catch (e) {}
             })
             .then(function () {
+              // 单段 GIF 20MB 上限：超限先 gifsicle 优化，再逐级降质重编码；失败保留当前最优成品
+              if (seg.gifPath && seg.gifSize > 0) {
+                return enforceCourseGifSize(inputPath, start, dur, gifPath, p, sender).then(function (er) {
+                  seg.gifSize = er.size;
+                  if (er.overflow) seg.note = (seg.note ? seg.note + "；" : "") + "GIF 已尽力压缩仍超 20MB（" + formatSize(er.size) + "）";
+                });
+              }
+            })
+            .then(function () {
               // 明确判定无音轨（false）才跳过；true 或未知（null）都尝试抽取，以实际抽取结果为准
               if (hasAudio === false) { seg.note = seg.note || "无音轨，仅导出 GIF"; return null; }
               return extractSegmentMp3(inputPath, start, dur, mp3Path).then(function (ar) {
@@ -2035,28 +2081,71 @@ ipcMain.handle("split-course", function (event, data) {
 
 /* ===== GitHub 更新模块：检查 Releases → 多镜像下载 → 手动替换 ===== */
 
-function httpJson(url, token) {
+/* 取响应头首值（net 响应头值可能为字符串或数组，键名大小写不敏感） */
+function hdr(headers, name) {
+  if (!headers) return "";
+  var v = headers[name] || headers[String(name).toLowerCase()] || headers[String(name).toUpperCase()];
+  if (Array.isArray(v)) return v[0] != null ? String(v[0]) : "";
+  return v != null ? String(v) : "";
+}
+
+/* 统一 GET：走 Electron Chromium 网络栈（自动遵循系统代理、信任系统证书库），
+   自动跟随 302 重定向。返回 { status, headers, stream, url, destroy }；stream 为可读流。
+   主进程 Node 原生 https 不读 Windows 系统代理与自签根，会被本机 MITM 代理拦在 TLS 握手，故更新链路统一用 net。 */
+function netGet(url, headers, timeoutMs) {
   return new Promise(function (resolve, reject) {
-    var headers = { "User-Agent": "mp4-to-gif-update", "Accept": "application/vnd.github+json" };
-    if (token) headers.Authorization = "Bearer " + token;
-    var req = https.get(url, { headers: headers }, function (res) {
-      var body = "";
-      res.on("data", function (d) { body += d; });
-      res.on("end", function () {
-        if (res.statusCode >= 200 && res.statusCode < 300) {
+    var settled = false, timer = null, req = null;
+    var done = function (err) {
+      if (settled) return; settled = true;
+      if (timer) clearTimeout(timer);
+      if (err) reject(err);
+    };
+    try {
+      req = net.request({ url: url, method: "GET", headers: headers || {} });
+    } catch (e) { return reject(e instanceof Error ? e : new Error(String(e))); }
+    timer = setTimeout(function () {
+      try { req.destroy(); } catch (_) {}
+      done(new Error("请求超时，请检查网络后重试"));
+    }, timeoutMs || 20000);
+    req.on("response", function (res) {
+      if (timer) clearTimeout(timer);
+      resolve({
+        status: res.statusCode,
+        headers: res.headers || {},
+        stream: res,
+        url: res.url || url,
+        destroy: function () { try { res.destroy(); } catch (_) {} }
+      });
+    });
+    req.on("error", function (e) { done(e instanceof Error ? e : new Error(String(e))); });
+    req.end();
+  });
+}
+
+function httpJson(url, token) {
+  var headers = { "User-Agent": "mp4-to-gif-update", "Accept": "application/vnd.github+json" };
+  if (token) headers.Authorization = "Bearer " + token;
+  return netGet(url, headers, 12000).then(function (r) {
+    return new Promise(function (resolve, reject) {
+      var chunks = [];
+      r.stream.on("data", function (d) { chunks.push(d); });
+      r.stream.on("end", function () {
+        var body = Buffer.concat(chunks).toString("utf8");
+        if (r.status >= 200 && r.status < 300) {
           try { resolve(JSON.parse(body)); } catch (e) { reject(new Error("响应解析失败")); }
         } else {
           var msg;
-          if (res.statusCode === 403) msg = "访问被限流或需要访问令牌（HTTP 403）；私有仓库请在下方设置填写 token";
-          else if (res.statusCode === 401) msg = "未授权（HTTP 401），请检查访问令牌是否有效";
-          else if (res.statusCode === 404) msg = "仓库或 Release 不存在（HTTP 404），请核对 owner / repo";
-          else msg = "更新请求失败（HTTP " + res.statusCode + "）";
+          if (r.status === 403) msg = "访问被限流或需要访问令牌（HTTP 403）；私有仓库请在下方设置填写 token";
+          else if (r.status === 401) msg = "未授权（HTTP 401），请检查访问令牌是否有效";
+          else if (r.status === 404) msg = "仓库或 Release 不存在（HTTP 404），请核对 owner / repo";
+          else msg = "更新请求失败（HTTP " + r.status + "）";
           reject(new Error(msg));
         }
       });
+      r.stream.on("error", function (e) { reject(e instanceof Error ? e : new Error(String(e))); });
     });
-    req.on("error", function (e) { reject(new Error("网络连接失败，请检查网络后重试：" + ((e && e.message) || e) + (e && e.code ? " [" + e.code + "]" : ""))); });
-    req.setTimeout(12000, function () { req.destroy(new Error("请求超时，请检查网络后重试")); });
+  }).catch(function (e) {
+    throw new Error("网络连接失败，请检查网络后重试：" + ((e && e.message) || e) + (e && e.code ? " [" + e.code + "]" : ""));
   });
 }
 
@@ -2071,19 +2160,10 @@ function pickAsset(list) {
   return exe || list[0];
 }
 
-/* 低层 GET：跟随 302 重定向，返回响应对象与最终直链，不消费 body */
-function requestFollow(url, headers, redirects) {
-  redirects = redirects || 0;
-  return new Promise(function (resolve, reject) {
-    var req = https.get(url, { headers: headers }, function (res) {
-      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirects < 5) {
-        res.resume();
-        return resolve(requestFollow(res.headers.location, headers, redirects + 1));
-      }
-      resolve({ res: res, finalUrl: url });
-    });
-    req.on("error", function (e) { reject(e); });
-    req.setTimeout(20000, function () { req.destroy(new Error("请求超时")); });
+/* 低层 GET：net 自动跟随 302 重定向，返回响应流与最终直链，不消费 body */
+function requestFollow(url, headers) {
+  return netGet(url, headers, 20000).then(function (r) {
+    return { res: r.stream, finalUrl: r.url };
   });
 }
 
@@ -2094,11 +2174,11 @@ function probeSupport(url, token) {
   return requestFollow(url, headers).then(function (p) {
     var res = p.res, total = 0;
     if (res.statusCode === 206) {
-      var cr = res.headers["content-range"] || "";
+      var cr = hdr(res.headers, "content-range");
       var m = /\/(\d+)\s*$/.exec(cr);
       total = m ? parseInt(m[1], 10) : 0;
     } else {
-      total = parseInt(res.headers["content-length"] || "0", 10) || 0;
+      total = parseInt(hdr(res.headers, "content-length") || "0", 10) || 0;
     }
     res.resume();
     return { support: res.statusCode === 206 && total > 0, total: total, finalUrl: p.finalUrl };
@@ -2118,14 +2198,14 @@ function downloadSingle(url, dest, token, onProgress) {
       var append = false, total = 0, start = 0;
       if (resumeOffset > 0 && status === 206) {
         append = true; start = resumeOffset;
-        var cr = res.headers["content-range"] || "";
+        var cr = hdr(res.headers, "content-range");
         var m = /\/(\d+)\s*$/.exec(cr);
         total = m ? parseInt(m[1], 10) : 0;
       } else {
         // 服务器不支持续传：丢弃残留，全量重下
         if (resumeOffset > 0) { res.resume(); try { fs.rmSync(dest, { force: true }); } catch (e) {} }
         if (status !== 200) { res.resume(); return reject(new Error("HTTP " + status)); }
-        total = parseInt(res.headers["content-length"] || "0", 10) || 0;
+        total = parseInt(hdr(res.headers, "content-length") || "0", 10) || 0;
       }
       var received = start, firstByte = false, idleTimer = null;
       function armIdle(ms) {
@@ -2292,13 +2372,11 @@ ipcMain.handle("probe-mirrors", function (_e, data) {
       var headers = { "User-Agent": "mp4-to-gif-update", "Range": "bytes=0-0" };
       var done = false;
       var finish = function (ok, ms) { if (!done) { done = true; resolve({ id: m.id, label: m.label, ms: ms, ok: ok, prefix: m.prefix }); } };
-      var req = https.get(url, { headers: headers }, function (res) {
+      netGet(url, headers, 8000).then(function (r) {
         var ms = Date.now() - start;
-        res.resume();
-        finish(res.statusCode < 500, ms);
-      });
-      req.on("error", function () { finish(false, null); });
-      req.setTimeout(8000, function () { req.destroy(new Error("timeout")); finish(false, null); });
+        r.stream.resume();
+        finish(r.status < 500, ms);
+      }).catch(function () { finish(false, null); });
     });
   }
   return Promise.all(mirrors.map(ping)).then(function (list) {

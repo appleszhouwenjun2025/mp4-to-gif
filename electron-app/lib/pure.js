@@ -215,9 +215,33 @@ function estimateEta(duration, history) {
   return Math.max(1, Math.round((duration || 0) * med));
 }
 
+/* 课程切段单段 GIF 体积上限：20MB（字节）。超限先 gifsicle 优化，再按下列阶梯逐级降质重编码。 */
+var COURSE_GIF_MAX_BYTES = 20 * 1024 * 1024;
+
+/* 课程切段 GIF 超限降质阶梯：逐级降帧率 / 减色 / 缩尺寸，宽高保持偶数与原始比例。
+   返回 [{width,height,fps,colorCount}, …]，按顺序重编码，达标即停。 */
+function courseGifTiers(baseW, baseH, baseFps, baseColors) {
+  baseW = Math.max(2, Math.round(baseW) || 640);
+  baseH = Math.max(2, Math.round(baseH) || 360);
+  var fps0 = clamp(parseInt(baseFps, 10) || 10, 1, 30);
+  var colors0 = clamp(parseInt(baseColors, 10) || 128, 2, 256);
+  var even = function (v) { v = Math.max(2, Math.round(v)); return v + (v % 2); };
+  var ratio = baseH / baseW;
+  function mk(w, fps, colors) {
+    var ww = even(w);
+    return { width: ww, height: even(ww * ratio), fps: clamp(fps, 1, 30), colorCount: clamp(colors, 2, 256) };
+  }
+  return [
+    mk(baseW, Math.max(5, fps0 - 2), Math.min(colors0, 96)),
+    mk(baseW * 0.75, Math.max(4, fps0 - 4), 64),
+    mk(baseW * 0.6, 5, 32)
+  ];
+}
+
 module.exports = {
   clamp, safeBaseName, timeToSeconds, isVideoFile, isImageFile, isAnimFile, formatSize,
   ditherArg, statsMode, parseProbe, archiveDir,
   detectImageSequence, resolveConflictPath, paramSignature, alignToKeyframe,
-  parseScenePoints, buildSegments, estimateEta
+  parseScenePoints, buildSegments, estimateEta,
+  COURSE_GIF_MAX_BYTES, courseGifTiers
 };

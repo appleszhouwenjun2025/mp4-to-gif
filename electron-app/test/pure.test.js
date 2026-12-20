@@ -169,4 +169,22 @@ test("estimateEta 按历史中位倍率估算耗时，样本不足返回 null", 
   assert.strictEqual(pure.estimateEta(20, [{ dur: 0, sec: 0 }]), null);
 });
 
+test("courseGifTiers 逐级降质且宽高为偶数，上限为 20MB", function () {
+  assert.strictEqual(pure.COURSE_GIF_MAX_BYTES, 20 * 1024 * 1024);
+  const tiers = pure.courseGifTiers(640, 360, 10, 128);
+  assert.strictEqual(tiers.length, 3);
+  for (let i = 0; i < tiers.length; i++) {
+    assert.strictEqual(tiers[i].width % 2, 0);
+    assert.strictEqual(tiers[i].height % 2, 0);
+    assert.ok(tiers[i].colorCount >= 2 && tiers[i].colorCount <= 256);
+    assert.ok(tiers[i].fps >= 1 && tiers[i].fps <= 30);
+  }
+  for (let i = 1; i < tiers.length; i++) {
+    assert.ok(tiers[i].width <= tiers[i - 1].width);
+    assert.ok(tiers[i].fps <= tiers[i - 1].fps);
+    assert.ok(tiers[i].colorCount <= tiers[i - 1].colorCount);
+  }
+  assert.strictEqual(tiers[2].colorCount, 32);
+});
+
 console.log("\n纯函数测试通过：" + passed + " 组断言。");

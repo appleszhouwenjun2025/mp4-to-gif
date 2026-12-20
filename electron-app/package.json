@@ -1,6 +1,6 @@
 {
   "name": "mp4-to-gif",
-  "version": "1.16.1",
+  "version": "1.17.0",
   "description": "MP4 转 GIF / APNG / 动画 WebP 本地转换工具（内置 FFmpeg 快速转码，支持 GitHub 更新）",
   "main": "main.js",
   "scripts": {
