@@ -9,11 +9,11 @@ const {
   ditherArg, statsMode, parseProbe, archiveDir,
   detectImageSequence, resolveConflictPath, paramSignature, alignToKeyframe,
   parseScenePoints, buildSegments, estimateEta,
-  COURSE_GIF_MAX_BYTES, courseGifTiers
+  COURSE_GIF_MAX_BYTES, COURSE_GIF_TARGET_BYTES, courseGifTiers
 } = require("./lib/pure.js");
 const ziputil = require("./lib/ziputil.js");
 
-const APP_VERSION = "1.17.0";
+const APP_VERSION = "1.17.1";
 
 /* 可导入的视频扩展名（目录批量导入 / CLI 复用） */
 var VIDEO_EXT = [".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".flv", ".wmv", ".ts", ".m2ts"];
@@ -785,25 +785,29 @@ function postOptimizeGif(outputPath, payload) {
   });
 }
 
-/* 课程切段单段 GIF 体积上限 20MB：超限先 gifsicle 优化，再按阶梯逐级降质重编码。
-   任一步失败都保留当前最优成品，不阻断整段；resolve { size, reduced, overflow }。 */
+/* 课程切段单段 GIF 体积上限 20MB：达标线 18MB 留余量。超限先 gifsicle 优化，再按阶梯逐级降质重编码，
+   每级重编码后再优化一轮；任一步失败都保留当前最优成品，不阻断整段；resolve { size, reduced, overflow }。 */
 function enforceCourseGifSize(inputPath, start, dur, gifPath, p, sender) {
   return new Promise(function (resolve) {
     var sizeOf = function () { try { return fs.existsSync(gifPath) ? fs.statSync(gifPath).size : 0; } catch (e) { return 0; } };
     var initial = sizeOf();
-    if (initial <= COURSE_GIF_MAX_BYTES) return resolve({ size: initial, reduced: false, overflow: false });
+    if (initial <= COURSE_GIF_TARGET_BYTES) return resolve({ size: initial, reduced: false, overflow: false });
 
     postOptimizeGif(gifPath, p).then(function () {
-      if (sizeOf() <= COURSE_GIF_MAX_BYTES) return resolve({ size: sizeOf(), reduced: true, overflow: false });
+      if (sizeOf() <= COURSE_GIF_TARGET_BYTES) return resolve({ size: sizeOf(), reduced: true, overflow: false });
 
       var tiers = courseGifTiers(p.width, p.height, p.fps, p.colorCount);
       var idx = 0;
       function nextTier() {
-        if (idx >= tiers.length) return resolve({ size: sizeOf(), reduced: true, overflow: true });
+        if (idx >= tiers.length) {
+          var sz = sizeOf();
+          return resolve({ size: sz, reduced: true, overflow: sz > COURSE_GIF_MAX_BYTES });
+        }
         var t = tiers[idx++];
         var np = Object.assign({}, p, { width: t.width, height: t.height, fps: t.fps, colorCount: t.colorCount, scale: 1, sizeMode: "custom" });
         var tmp = gifPath + ".re.gif";
         runFfmpeg(buildArgs(np, inputPath, tmp, { ss: start, dur: dur, noHwaccel: true }), tmp, dur, sender)
+          .then(function () { return postOptimizeGif(tmp, np); })
           .then(function () {
             var newSize = 0; try { newSize = fs.statSync(tmp).size; } catch (e) {}
             var curSize = sizeOf();
@@ -812,7 +816,7 @@ function enforceCourseGifSize(inputPath, start, dur, gifPath, p, sender) {
             } else {
               try { fs.rmSync(tmp, { force: true }); } catch (e) {}
             }
-            if (sizeOf() <= COURSE_GIF_MAX_BYTES) resolve({ size: sizeOf(), reduced: true, overflow: false });
+            if (sizeOf() <= COURSE_GIF_TARGET_BYTES) resolve({ size: sizeOf(), reduced: true, overflow: false });
             else nextTier();
           })
           .catch(function () { try { fs.rmSync(tmp, { force: true }); } catch (e) {} nextTier(); });

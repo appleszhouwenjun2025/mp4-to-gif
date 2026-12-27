@@ -215,11 +215,13 @@ function estimateEta(duration, history) {
   return Math.max(1, Math.round((duration || 0) * med));
 }
 
-/* 课程切段单段 GIF 体积上限：20MB（字节）。超限先 gifsicle 优化，再按下列阶梯逐级降质重编码。 */
+/* 课程切段单段 GIF 体积上限：20MB（告警线，超过即标注尽力压缩仍超限）。
+   达标线留 2MB 余量：压到 18MB 以内即视为达标，避免边界抖动。 */
 var COURSE_GIF_MAX_BYTES = 20 * 1024 * 1024;
+var COURSE_GIF_TARGET_BYTES = 18 * 1024 * 1024;
 
 /* 课程切段 GIF 超限降质阶梯：逐级降帧率 / 减色 / 缩尺寸，宽高保持偶数与原始比例。
-   返回 [{width,height,fps,colorCount}, …]，按顺序重编码，达标即停。 */
+   返回 [{width,height,fps,colorCount}, …]，按顺序重编码，达标即停；末两级为兜底强压。 */
 function courseGifTiers(baseW, baseH, baseFps, baseColors) {
   baseW = Math.max(2, Math.round(baseW) || 640);
   baseH = Math.max(2, Math.round(baseH) || 360);
@@ -234,7 +236,9 @@ function courseGifTiers(baseW, baseH, baseFps, baseColors) {
   return [
     mk(baseW, Math.max(5, fps0 - 2), Math.min(colors0, 96)),
     mk(baseW * 0.75, Math.max(4, fps0 - 4), 64),
-    mk(baseW * 0.6, 5, 32)
+    mk(baseW * 0.6, 5, 32),
+    mk(baseW * 0.5, 4, 24),
+    mk(baseW * 0.4, 3, 16)
   ];
 }
 
@@ -243,5 +247,5 @@ module.exports = {
   ditherArg, statsMode, parseProbe, archiveDir,
   detectImageSequence, resolveConflictPath, paramSignature, alignToKeyframe,
   parseScenePoints, buildSegments, estimateEta,
-  COURSE_GIF_MAX_BYTES, courseGifTiers
+  COURSE_GIF_MAX_BYTES, COURSE_GIF_TARGET_BYTES, courseGifTiers
 };
