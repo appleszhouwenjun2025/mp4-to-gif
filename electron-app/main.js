@@ -13,7 +13,7 @@ const {
 } = require("./lib/pure.js");
 const ziputil = require("./lib/ziputil.js");
 
-const APP_VERSION = "1.17.1";
+const APP_VERSION = "1.18.0";
 
 /* 可导入的视频扩展名（目录批量导入 / CLI 复用） */
 var VIDEO_EXT = [".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".flv", ".wmv", ".ts", ".m2ts"];
